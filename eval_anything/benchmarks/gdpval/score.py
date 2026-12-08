@@ -12,6 +12,7 @@ from zipfile import BadZipFile
 
 import urllib3
 
+from ...sources import checksum
 from .data import GOLD, Dataset
 from .judge import PANEL, judge, rendered
 from .submissions import EXCLUDED_SUBMISSIONS, load_source
@@ -70,12 +71,11 @@ def score(args):
         ids = sorted(ids)
         if not ids and not skipped:
             raise ValueError("No comparable tasks")
-        gold.preload("reference_files", ids)
         for source in (dl, dr):
             if source:
                 source.preload("deliverable_files", ids)
         image = None
-        if ids:
+        if any(left[i]["status"] == right[i]["status"] == "submitted" for i in ids):
             image = subprocess.check_output(
                 ["docker", "image", "inspect", "--format", "{{.Id}}", args.renderer_image],
                 text=True,
@@ -83,10 +83,7 @@ def score(args):
 
         # Include actual bytes, so replacing a submission at the same path cannot reuse a vote.
         def identify(entry):
-            files = {}
-            for name, path in entry["files"].items():
-                with path.open("rb") as f:
-                    files[name] = hashlib.file_digest(f, "sha256").hexdigest()
+            files = {name: checksum(path) for name, path in entry["files"].items()}
             return {"text": entry["text"], "status": entry["status"], "files": files}
 
         protocol = hashlib.sha256(
@@ -119,7 +116,9 @@ def score(args):
         rng.shuffle(order)
         slots = list(PANEL)
         rng.shuffle(slots)
-        schedule = {task: (slots[n % 3], bool(rng.randrange(2))) for n, task in enumerate(order)}
+        schedule = {
+            task: (slots[n % len(slots)], bool(rng.randrange(2))) for n, task in enumerate(order)
+        }
 
         def compare(task):
             record = root / "votes" / (task + ".json")

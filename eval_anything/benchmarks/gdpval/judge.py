@@ -14,6 +14,7 @@ from zipfile import ZipFile, is_zipfile
 
 import urllib3
 
+from ...sources import checksum
 from . import ASSETS
 
 PANEL = {
@@ -51,8 +52,7 @@ def rendered(name, path, cache, image, depth=0):
                 try:
                     with archive.open(item) as src, part.open("wb") as dest:
                         shutil.copyfileobj(src, dest)
-                    with part.open("rb") as f:
-                        member = root / hashlib.file_digest(f, "sha256").hexdigest()
+                    member = root / checksum(part)
                     part.replace(member)
                     parts.extend(rendered(item.filename, member, cache, image, depth + 1))
                 finally:
@@ -60,8 +60,7 @@ def rendered(name, path, cache, image, depth=0):
         return parts
     # Cache by content, logical filename, renderer implementation and immutable image ID.
     script = (ASSETS / "render.py").read_bytes()
-    with path.open("rb") as f:
-        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    digest = checksum(path)
     key = hashlib.sha256(script + json.dumps([image, name, digest]).encode()).hexdigest()
     record = cache / "rendered" / (key + ".json")
     if not record.exists():
@@ -259,9 +258,13 @@ def _judge(config, slot, parts, cleanup):
         if choice.get("finish_reason") != "stop":
             raise ValueError(f"{model}: incomplete verdict")
         text = choice["message"]["content"]
+    if not isinstance(text, str):
+        raise TypeError(f"{model}: missing verdict text")
     decision = json.loads(text.strip().removeprefix("```json").removesuffix("```").strip())
-    if decision.get("winner") not in ("A", "B", "tie") or not isinstance(
-        decision.get("reason"), str
+    if (
+        not isinstance(decision, dict)
+        or decision.get("winner") not in ("A", "B", "tie")
+        or not isinstance(decision.get("reason"), str)
     ):
         raise ValueError(f"{model}: invalid verdict")
-    return decision
+    return {"winner": decision["winner"], "reason": decision["reason"]}

@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Run packaged agent benchmarks with EnvWeaver."
 requires-python = ">=3.11"
 readme = "README.md"
-dependencies = ["envweaver", "urllib3>=2.3,<3"]
+dependencies = ["envweaver==0.0.5", "urllib3>=2.3,<3"]
 
 [project.scripts]
 eval-anything = "eval_anything.cli:main"
@@ -16,8 +16,10 @@ eval-anything = "eval_anything.cli:main"
 [tool.hatch.build.targets.wheel]
 packages = ["eval_anything"]
 
-[tool.uv]
-upgrade-package = ["envweaver"]
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple"
+default = true
 
 [tool.ruff]
 line-length = 100

@@ -256,6 +256,26 @@ class GDPvalTests(unittest.TestCase):
                 )
             self.assertEqual((out / ".brave-index").read_text(), "3")
 
+    def test_chat_judge_accepts_only_verdict_fields(self):
+        config = {"gpt": {"base_url": "http://localhost/v1", "api_key": "test"}}
+        verdict = {"winner": "B", "reason": "more complete"}
+        for content in (None, "[]", json.dumps({**verdict, "a_source": "forged"})):
+            response = {"choices": [{"finish_reason": "stop", "message": {"content": content}}]}
+            with (
+                self.subTest(content=content),
+                patch(
+                    "urllib3.request",
+                    return_value=SimpleNamespace(status=200, data=json.dumps(response)),
+                ),
+            ):
+                if content is None or content == "[]":
+                    with self.assertRaisesRegex(
+                        TypeError if content is None else ValueError, "verdict"
+                    ):
+                        judge(config, "gpt", [])
+                else:
+                    self.assertEqual(judge(config, "gpt", []), verdict)
+
     def test_archived_video_sent_to_native_gemini(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
