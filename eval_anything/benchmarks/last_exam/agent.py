@@ -2,12 +2,10 @@
 
 from envweaver import AleClawAgent as NativeAleClawAgent
 
-from ..session import ModelSession
+from ..session import start_model_session
 
 
-class AleClawAgent(ModelSession, NativeAleClawAgent):
-    sdk_agent = NativeAleClawAgent
-
+class AleClawAgent(NativeAleClawAgent):
     def run(self, *, goal, runtime, instance, output, cwd):
         # The SDK keeps worker options separate from the saved constructor config.
         generation = self._options.setdefault("extra_generation_kwargs", {})
@@ -17,5 +15,5 @@ class AleClawAgent(ModelSession, NativeAleClawAgent):
                     k: v for k, v in (generation[key] or {}).items() if k.lower() != "x-session-id"
                 }
         headers = generation.setdefault("extra_headers", {})
-        headers["X-Session-Id"] = self.start_model_session(output)
+        headers["X-Session-Id"] = start_model_session(output)
         return super().run(goal=goal, runtime=runtime, instance=instance, output=output, cwd=cwd)

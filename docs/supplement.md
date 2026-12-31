@@ -7,10 +7,13 @@
 | Benchmark 使用说明 | `<benchmark>` 参数值 |
 |---|---|
 | [Terminal-Bench 2.1](../eval_anything/benchmarks/terminal/README.md) | `terminal-bench-2.1` |
+| [FeatureBench Fast](../eval_anything/benchmarks/featurebench/README.md) | `featurebench-fast` |
 | [DeepSWE v1.1](../eval_anything/benchmarks/deepswe/README.md) | `deepswe-v1.1` |
 | [Claw-Eval General](../eval_anything/benchmarks/claw/README.md) | `claw-eval-general` |
 | [Agents’ Last Exam v1.1 Docker](../eval_anything/benchmarks/last_exam/README.md) | `agents-last-exam-docker` |
 | [GDPval-AA v2.1](../eval_anything/benchmarks/gdpval/README.md) | `gdpval-aa-v2.1` |
+
+运行 `eval-anything prepare --help` 可查看支持单独准备的项目。新增 benchmark 时，在 `BENCHMARKS` 注册适配器并实现 `inventory(self, cache, only=None)`，CLI 会自动列出该项目。`cache` 指向当前版本的缓存目录，`only` 是 `--task` 指定的题目列表，省略时检查全部题目。该方法只读检查本地资源，返回题目名称列表和问题列表。下载和沙箱试启动由准备流程负责。
 
 ## 支持独立评分的 benchmark
 

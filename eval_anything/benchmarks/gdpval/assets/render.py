@@ -5,6 +5,7 @@ import io
 import json
 import mimetypes
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -29,24 +30,31 @@ OFFICE = {
 }
 
 
-def binary(mime, data):
-    return {"mime": mime, "data": base64.b64encode(data).decode("ascii")}
+def binary(mime, data, size, resized=False):
+    return {
+        "width": size[0],
+        "height": size[1],
+        "resized": resized,
+        "mime": mime,
+        "data": base64.b64encode(data).decode("ascii"),
+    }
 
 
 def run(*args):
     return subprocess.run(args, check=True, stdout=subprocess.PIPE, timeout=180).stdout
 
 
-def parts(name, data):
+def parts(name, data, edge):
     suffix = Path(name).suffix.lower()
-    yield {"text": "File: " + name}
     mime = mimetypes.guess_type(name)[0] or ""
     if (mime.startswith("image/") or suffix == ".psd") and suffix != ".svg":
         with Image.open(io.BytesIO(data)) as im:
             im = ImageOps.exif_transpose(im).convert("RGB")
+            original = im.size
+            im.thumbnail((edge, edge), Image.Resampling.LANCZOS)
             buf = io.BytesIO()
             im.save(buf, "PNG")
-            yield binary("image/png", buf.getvalue())
+            yield binary("image/png", buf.getvalue(), im.size, im.size != original)
         return
     if suffix not in OFFICE and suffix != ".pdf":
         yield {"text": data.decode("utf-8-sig")}
@@ -82,14 +90,27 @@ def parts(name, data):
             )
             path = path.with_suffix(".pdf")
         yield {"text": run("pdftotext", "-layout", str(path), "-").decode()}
-        run("pdftoppm", "-jpeg", "-scale-to", "1280", str(path), str(root / "page"))
+        run(
+            "pdftoppm",
+            "-jpeg",
+            "-jpegopt",
+            "quality=90",
+            "-scale-to",
+            str(edge),
+            str(path),
+            str(root / "page"),
+        )
         pages = sorted(root.glob("page-*.jpg"), key=lambda p: int(p.stem.split("-")[-1]))
-        if not pages:
-            raise ValueError("Document rendered no pages")
+        expected = re.search(rb"^Pages:\s+(\d+)", run("pdfinfo", str(path)), re.MULTILINE)
+        if not pages or not expected or len(pages) != int(expected[1]):
+            raise ValueError(f"Incomplete PDF rendering ({len(pages)} pages)")
         for page in pages:
-            yield binary("image/jpeg", page.read_bytes())
+            with Image.open(page) as im:
+                yield binary("image/jpeg", page.read_bytes(), im.size)
 
 
 if __name__ == "__main__":
     os.environ["HOME"] = "/tmp"
-    json.dump(list(parts(sys.argv[1], sys.stdin.buffer.read())), sys.stdout)
+    for part in parts(sys.argv[1], sys.stdin.buffer.read(), int(sys.argv[2])):
+        print(json.dumps(part, ensure_ascii=False))
+    print(json.dumps({"complete": True}))

@@ -30,13 +30,34 @@ def safe_path(root, name):
     return resolved
 
 
+def validate(path, info):
+    size = path.stat().st_size
+    if "lfs" in info:
+        digest = checksum(path)
+        expected = info["lfs"]["sha256"]
+    else:
+        h = hashlib.sha1(f"blob {size}\0".encode())
+        with path.open("rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        digest, expected = h.hexdigest(), info["blobId"]
+    if size != info["size"] or digest != expected:
+        raise ValueError(f"Corrupt HF artifact: {path.name}")
+
+
 def fetch(url, path, proxy, info=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     # Publish only complete downloads. Concurrent cache users share the same file.
     with path.with_name(path.name + ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if path.exists() and (not info or path.stat().st_size == info["size"]):
-            return path
+        if path.is_file():
+            if not info:
+                return path
+            try:
+                validate(path, info)
+                return path
+            except ValueError:
+                pass  # Replace a corrupt cached download only after validation.
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
             part = Path(tmp.name)
         try:
@@ -62,18 +83,7 @@ def fetch(url, path, proxy, info=None):
                 check=True,
             )
             if info:
-                size = part.stat().st_size
-                if "lfs" in info:
-                    digest = checksum(part)
-                    expected = info["lfs"]["sha256"]
-                else:
-                    h = hashlib.sha1(f"blob {size}\0".encode())
-                    with part.open("rb") as f:
-                        for chunk in iter(lambda: f.read(1 << 20), b""):
-                            h.update(chunk)
-                    digest, expected = h.hexdigest(), info["blobId"]
-                if size != info["size"] or digest != expected:
-                    raise ValueError(f"Corrupt HF artifact: {path.name}")
+                validate(part, info)
             os.replace(part, path)
         finally:
             part.unlink(missing_ok=True)
@@ -81,21 +91,28 @@ def fetch(url, path, proxy, info=None):
 
 
 class Dataset:
-    def __init__(self, cache, source, proxy=None):
+    def __init__(self, cache, source, proxy=None, *, local_only=False):
+        self.local_only = local_only
         self.repo, self.revision = source
         self.root = cache / "gdpval-assets" / self.revision
         self.proxy = proxy
-        index = fetch(
-            f"https://huggingface.co/api/datasets/{self.repo}/revision/{self.revision}?blobs=true",
-            self.root / "index.json",
-            proxy,
-        )
+        index = self.root / "index.json"
+        if not local_only:
+            fetch(
+                f"https://huggingface.co/api/datasets/{self.repo}/revision/{self.revision}?blobs=true",
+                index,
+                proxy,
+            )
         meta = json.loads(index.read_text())
         if meta["sha"] != self.revision:
             raise ValueError("Unexpected HF revision")
         self.index = {v["rfilename"]: v for v in meta["siblings"]}
 
     def file(self, name):
+        if self.local_only:
+            path = safe_path(self.root, name)
+            validate(path, self.index[name])
+            return path
         return fetch(
             f"https://huggingface.co/datasets/{self.repo}/resolve/{self.revision}/{quote(name)}",
             safe_path(self.root, name),
@@ -105,12 +122,8 @@ class Dataset:
 
     @cached_property
     def rows(self):
-        try:
-            import pyarrow.parquet as pq
-        except ImportError as exc:
-            raise ValueError(
-                "Install eval-anything[gdpval] to read the pinned task tables"
-            ) from exc
+        import pyarrow.parquet as pq
+
         rows = pq.read_table(self.file(TABLE)).to_pylist()
         catalog = {r["task_id"]: r for r in rows}
         if len(rows) != 220 or len(catalog) != len(rows):
@@ -120,7 +133,7 @@ class Dataset:
     def reference(self, name):
         return office_copy(self.file(name), safe_path(self.root / "office-v1", name))
 
-    def preload(self, column, ids, *, resolve=None):
+    def preload(self, column, ids, *, resolve=None, workers=8):
         names = sorted({name for task in ids for name in self.rows[task][column]})
-        with ThreadPoolExecutor(max_workers=8) as pool:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             return dict(zip(names, pool.map(resolve or self.file, names), strict=True))

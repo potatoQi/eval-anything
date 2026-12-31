@@ -1,7 +1,10 @@
 import argparse
+import gzip
 import json
 import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -14,29 +17,20 @@ runtime = Runtime()
 instance = runtime.connect(path=args.parse_args().instance)
 settings = json.loads(Path("settings.json").read_text())
 runtime.upload(instance=instance, source=Path("tests"), target="/tests")
+# These inputs live only in the verifier package until the agent has finished.
+for resource in settings.get("resources", []):
+    source = Path("data") / resource["sha256"]
+    target = str(Path(settings["cwd"]) / resource["target"])
+    with tempfile.TemporaryDirectory() as temp:
+        if resource.get("gzip"):
+            with gzip.open(source, "rb") as stream, (Path(temp) / "raw").open("wb") as raw:
+                shutil.copyfileobj(stream, raw)
+            source = Path(temp) / "raw"
+        runtime.upload(instance=instance, source=source, target=target)
+
 # Set download locations only inside the grading subprocess. Custom package indexes,
 # credentials and uv configuration always take precedence.
 grade = r"""
-mirror=$1
-if [ -n "$mirror" ]; then
-    if [ -z "${UV_DOWNLOAD_URL:-}${INSTALLER_DOWNLOAD_URL:-}${UV_INSTALLER_GHE_BASE_URL:-}${UV_INSTALLER_GITHUB_BASE_URL:-}${UV_GITHUB_TOKEN:-}" ]; then
-        export UV_DOWNLOAD_URL="${mirror}uv"
-    fi
-    if [ -z "${UV_PYTHON_INSTALL_MIRROR:-}${UV_PYTHON_DOWNLOADS_JSON_URL:-}" ]; then
-        export UV_PYTHON_INSTALL_MIRROR="${mirror}python"
-    fi
-    if [ -z "${UV_CONFIG_FILE:-}${UV_INDEX:-}${UV_EXTRA_INDEX_URL:-}${UV_DEFAULT_INDEX:-}${UV_INDEX_URL:-}${UV_OFFLINE:-}${UV_NO_INDEX:-}${UV_NO_CACHE:-}${UV_KEYRING_PROVIDER:-}${UV_SYSTEM_CONFIG_DIR:-}${NETRC:-}${XDG_CONFIG_DIRS:-}" ] &&
-        [ ! -e /etc/uv/uv.toml ] && [ ! -e /etc/xdg/uv/uv.toml ] && [ ! -e "${XDG_CONFIG_HOME:-$HOME/.config}/uv/uv.toml" ] && [ ! -e "$HOME/.netrc" ]; then
-        dir=$PWD
-        while [ ! -e "$dir/uv.toml" ] && [ ! -e "$dir/pyproject.toml" ]; do
-            if [ "$dir" = / ]; then export UV_DEFAULT_INDEX="${mirror}simple/"; break; fi
-            dir=${dir%/*}
-            dir=${dir:-/}
-        done
-    fi
-    export no_proxy="${no_proxy:-${NO_PROXY:-}},$2"
-    export NO_PROXY="$no_proxy"
-fi
 mkdir -p /logs/verifier
 rm -f /logs/verifier/reward.txt /logs/verifier/ctrf.json
 export TEST_DIR=/tests
@@ -53,7 +47,7 @@ try:
         command=[
             "sh",
             "-c",
-            grade,
+            settings["release_env"] + grade,
             "grade",
             mirror,
             urlsplit(mirror).hostname or "",
@@ -75,25 +69,24 @@ except Exception:
         print(f"Verifier log unavailable: {diagnostic_error}", file=sys.stderr)
     raise
 
-read_script = """import json
-from pathlib import Path
-root=Path('/logs/verifier')
-reward=root/'reward.txt'
-if not reward.is_file():
-    raise RuntimeError('Official test did not produce reward.txt: '+(root/'official.log').read_text(errors='replace')[-8000:])
-report=root/'ctrf.json'
-ctrf=json.loads(report.read_text()) if report.exists() else None
-if ctrf is None or ctrf.get('results',{}).get('summary',{}).get('tests',0)==0:
-    raise RuntimeError('Official pytest did not report collected tests: '+(root/'official.log').read_text(errors='replace')[-8000:])
-print(json.dumps({'score':float(reward.read_text().strip()),'ctrf':ctrf,'official_log_tail':(root/'official.log').read_text(errors='replace')[-16000:]},allow_nan=False))
-"""
-status, stdout, stderr = runtime.exec(
-    instance=instance, command=["python3", "-c", read_script], timeout=30
-)
-if status:
-    raise RuntimeError(stderr)
-result = json.loads(stdout)
-result["official_exit_code"] = code
+# The controller Python configured for file transfer need not be on the task's PATH.
+with tempfile.TemporaryDirectory() as temp:
+    root = Path(temp) / "reports"
+    runtime.download(instance=instance, source="/logs/verifier", target=root)
+    tail = (root / "official.log").read_text(errors="replace")[-16000:]
+    reward = root / "reward.txt"
+    report = root / "ctrf.json"
+    if not reward.is_file():
+        raise RuntimeError("Official test did not produce reward.txt: " + tail[-8000:])
+    ctrf = json.loads(report.read_text()) if report.is_file() else None
+    if not ctrf or not ctrf.get("results", {}).get("summary", {}).get("tests"):
+        raise RuntimeError("Official pytest did not report collected tests: " + tail[-8000:])
+    result = {
+        "score": float(reward.read_text().strip()),
+        "ctrf": ctrf,
+        "official_log_tail": tail,
+        "official_exit_code": code,
+    }
 if err:
     result["official_stderr"] = err[-4000:]
 print(json.dumps(result, allow_nan=False))

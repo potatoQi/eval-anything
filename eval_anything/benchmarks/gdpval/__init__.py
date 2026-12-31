@@ -1,18 +1,27 @@
 import hashlib
 import json
-from contextlib import nullcontext
-from pathlib import Path
+import os
 from typing import ClassVar
 
 import envweaver as ew
 
+from ...sources import checksum, validate_proxy
 from ..base import Benchmark
-from .brave import brave_gateway
+from ..docker import runtime_proxy
 from .data import GOLD, Dataset
+from .preparation import (
+    ASSETS,
+    HOME,
+    IMAGE,
+    check_dependencies,
+    check_services,
+    check_task,
+    ensure_images,
+    inventory,
+)
 from .submissions import export_run
-
-ASSETS = Path(__file__).parent / "assets"
-HOME = "/home/user"
+from .web.gateway import gateway
+from .web.keys import parse_keys, read_key_file
 
 
 class GDPval(Benchmark):
@@ -24,18 +33,52 @@ class GDPval(Benchmark):
     generation_only = True
     harness_defaults: ClassVar[dict] = {"StirrupAgent": {"view_image": True}}
 
-    def __init__(self, *, image=None, verifier_image=None, brave_api_key=None):
-        self.brave_keys = []
-        if brave_api_key is not None:
-            keys = brave_api_key if isinstance(brave_api_key, list) else [brave_api_key]
-            if not keys or not all(isinstance(key, str) and key.strip() for key in keys):
-                raise ValueError("brave_api_key requires a nonempty string or list of keys")
-            self.brave_keys = list(dict.fromkeys(keys))
-        default_tag = "2.1-brave" if len(self.brave_keys) > 1 else "2.1"
-        self.image = image or f"eval-anything/gdpval:{default_tag}"
+    prepare_cached = True
+    inventory = inventory
+    check_dependencies = check_dependencies
+    check_services = check_services
+
+    def __init__(
+        self,
+        *,
+        image=None,
+        verifier_image=None,
+        brave_api_key=None,
+        serper_api_key=None,
+        brave_api_key_file=None,
+        serper_api_key_file=None,
+        search_backend="brave",
+        fetch_backend="stirrup",
+        prepare_workers=4,
+        web_proxy=None,
+    ):
+        if search_backend not in ("brave", "serper"):
+            raise ValueError("search_backend must be brave or serper")
+        if fetch_backend not in ("stirrup", "serper"):
+            raise ValueError("fetch_backend must be stirrup or serper")
+        if type(prepare_workers) is not int or prepare_workers < 1:
+            raise ValueError("prepare_workers must be a positive integer")
+        self.prepare_workers = prepare_workers
+        self.web_proxy = validate_proxy(web_proxy) if web_proxy not in (None, "") else web_proxy
+        self.routes = {"search": search_backend, "fetch": fetch_backend}
+        self.keys = {}
+        self.key_files = {}
+        for name, value, filename in (
+            ("brave", brave_api_key, brave_api_key_file),
+            ("serper", serper_api_key, serper_api_key_file),
+        ):
+            if filename is not None:
+                if value is not None:
+                    raise ValueError(f"Choose either {name}_api_key_file or {name}_api_key")
+                if not isinstance(filename, str) or not filename.strip():
+                    raise ValueError(f"{name}_api_key_file requires a nonempty path")
+                self.key_files[name] = filename
+            elif value is not None:
+                self.keys[name] = parse_keys(value, name + "_api_key")
+        self.image = image or IMAGE
         self.verifier_image = verifier_image or self.image
         self.pool_directory = (
-            "pool-office-v1-"
+            "pool-office-v2-"
             + hashlib.sha256(json.dumps([self.image, self.verifier_image]).encode()).hexdigest()[
                 :16
             ]
@@ -47,10 +90,22 @@ class GDPval(Benchmark):
     def catalog(self, source):
         return sorted(source.rows)
 
-    def prepare(self, pool, source, missing, proxy):
+    def prepare(self, pool, source, names, proxy):
+        ensure_images(self, proxy)
+        cached = {name for name in names if (pool.root / name / "task.json").exists()}
+        if errors := self.parallel(
+            lambda name: check_task(self, pool, source, name), sorted(cached)
+        ):
+            raise ValueError(
+                "Damaged GDPval task pool. Use a fresh --cache or move the affected task folders aside:\n"
+                + "\n".join(errors)
+            )
+        missing = [name for name in names if name not in cached]
         if not missing:
             return
-        references = source.preload("reference_files", missing, resolve=source.reference)
+        references = source.preload(
+            "reference_files", missing, resolve=source.reference, workers=self.prepare_workers
+        )
         config = {"command": ["sleep", "infinity"]}
         task_ref = ew.RuntimeRef("docker", self.image, config)
         verifier_ref = ew.RuntimeRef("docker", self.verifier_image, config)
@@ -65,7 +120,8 @@ class GDPval(Benchmark):
             template[: template.index("## Reference Files Location")]
             + template[template.index("## Completing Your Work") :]
         )
-        for name in missing:
+
+        def save(name):
             row = source.rows[name]
             context = [
                 {"source": str(references[p]), "target": f"{HOME}/{p}"}
@@ -84,12 +140,32 @@ class GDPval(Benchmark):
                     {"type": "text", "text": prompt.replace("[task description]", row["prompt"])}
                 ],
                 cwd=HOME,
-                metadata={"agent_timeout": 10800},
+                metadata={
+                    "agent_timeout": 10800,
+                    "reference_sha256": [checksum(references[p]) for p in row["reference_files"]],
+                },
                 task_runtime_ref=task_ref,
                 context=context,
                 verifier_runtime_ref=verifier_ref,
                 verifier=verifier,
             )
+
+        if errors := self.parallel(save, missing):
+            raise ValueError("\n".join(errors))
+
+    def gateway_proxy(self, runtime_proxy):
+        return runtime_proxy if self.web_proxy is None else self.web_proxy
+
+    def configure_probe(self, proxy, config):
+        # No harness, search credentials or model are needed for setup.
+        self.network(config)
+
+    @staticmethod
+    def network(config):
+        network = (config.get("task_runtime_config") or {}).get("network") or "bridge"
+        if network == "none":
+            raise ValueError("GDPval web tools require a Docker network")
+        return network
 
     def runtime(self, *, output, proxy, config, agent):
         self.output = output
@@ -113,15 +189,28 @@ class GDPval(Benchmark):
                 raise ValueError(f"Set {key} for the selected model")
         env = agent.setdefault("env", {})
         if proxy:
-            env.update(HTTP_PROXY=proxy, HTTPS_PROXY=proxy)
-        if len(self.brave_keys) > 1:
-            network = (config.get("task_runtime_config") or {}).get("network") or "bridge"
-            return brave_gateway(output, env, self.brave_keys, network, proxy, self.image)
-        if self.brave_keys:
-            env["BRAVE_API_KEY"] = self.brave_keys[0]
-        elif not env.get("BRAVE_API_KEY"):
-            raise ValueError("GDPval-AA requires brave_api_key or harness env.BRAVE_API_KEY")
-        return nullcontext({})
+            runtime_proxy({"env": env}, proxy, agent)
+        active = {}
+        for name in ("brave", "serper"):
+            variable = name.upper() + "_API_KEY"
+            if variable in (config.get("task_runtime_config") or {}).get("env", {}):
+                raise ValueError(f"Keep {variable} on the host, outside task_runtime_config.env")
+            explicit = env.pop(variable, None)
+            if name not in self.routes.values():
+                continue
+            if name in self.key_files:
+                active[name] = read_key_file(self.key_files[name], name + "_api_key_file")
+            else:
+                active[name] = self.keys.get(name) or parse_keys(
+                    explicit if explicit is not None else os.environ.get(variable), variable
+                )
+        self.key_digest = hashlib.sha256(json.dumps(active, sort_keys=True).encode()).hexdigest()
+        env.update(
+            GDPVAL_SEARCH_BACKEND=self.routes["search"], GDPVAL_FETCH_BACKEND=self.routes["fetch"]
+        )
+        return gateway(
+            output, env, self.network(config), self.gateway_proxy(proxy), self.routes, active
+        )
 
     def run_protocol(self, tasks, run_round):
         entries = export_run(self.output, {t.name for t in tasks}, run_round)

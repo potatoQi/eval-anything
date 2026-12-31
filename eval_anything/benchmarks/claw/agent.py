@@ -2,7 +2,7 @@
 
 from envweaver import ClawEvalAgent as NativeClawEvalAgent
 
-from ..session import ModelSession
+from ..session import start_model_session
 
 # Merge inside the sandbox so existing custom headers stay in the solver environment.
 _LAUNCH = r"""
@@ -18,10 +18,8 @@ os.execvp(command[0], command)
 """
 
 
-class ClawEvalAgent(ModelSession, NativeClawEvalAgent):
-    sdk_agent = NativeClawEvalAgent
-
+class ClawEvalAgent(NativeClawEvalAgent):
     def _command(self, prompt, images):
         command = super()._command(prompt, images)
-        session = self.start_model_session(self._output)
+        session = start_model_session(self._output)
         return [self._python, "-c", _LAUNCH, session, *command]

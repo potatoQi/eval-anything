@@ -11,8 +11,10 @@ archives, fixtures and container images retain their respective licenses.
 The Terminal-Bench download digests come from the official astral-sh/uv 0.9.5
 release assets and crates/uv-python/download-metadata.json at that tag.
 
-The small Claw General supplement in eval_anything/benchmarks/claw/assets/fixtures
-is the difference between data/fixtures.tar.gz at dataset revision
+The Claw General supplement is downloaded when building the runner image:
+https://github.com/potatoQi/eval-anything/releases/tag/claw-fixtures-v1
+See that release for the Claw-Eval, PinchBench and GPT4.pdf attribution and licenses.
+The supplement is the difference between data/fixtures.tar.gz at dataset revision
 ca978fd82edb77d52f26f4ccf3f9684a8df84341 and the General task files in
 claw-eval/claw-eval at 5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7.
 To reproduce it from those archives, run

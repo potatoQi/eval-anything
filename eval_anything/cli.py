@@ -2,29 +2,18 @@ import argparse
 import json
 import subprocess
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from .benchmarks import BENCHMARKS
+from .preflight import prepare
 from .runner import run
+from .sources import validate_proxy
 
 
 def proxy_url(value):
     try:
-        url = urlsplit(value)
-        if (
-            url.scheme in ("http", "https")
-            and url.hostname
-            and url.username is None
-            and url.password is None
-            and url.path in ("", "/")
-            and not url.query
-            and not url.fragment
-            and url.port != 0
-        ):
-            return value
-    except ValueError:
-        pass
-    raise argparse.ArgumentTypeError("expected an HTTP(S) proxy URL without credentials")
+        return validate_proxy(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def json_value(raw):
@@ -59,17 +48,8 @@ def concurrency(raw):
     )
 
 
-def main():
-    parser = argparse.ArgumentParser(prog="eval-anything")
-    commands = parser.add_subparsers(required=True)
-    command = commands.add_parser("run")
-    command.set_defaults(handler=run)
-    command.add_argument("benchmark", choices=BENCHMARKS)
-    command.add_argument(
-        "--harness", help="EnvWeaver Agent class (defaults to the benchmark preset)"
-    )
+def environment_options(command):
     for flag, description in (
-        ("--harness-settings", "constructor arguments for the selected EnvWeaver Agent"),
         ("--eval-settings", "EnvWeaver EvalConfig constructor arguments"),
         ("--benchmark-settings", "options interpreted by the selected benchmark"),
     ):
@@ -77,23 +57,10 @@ def main():
             flag, type=json_object, default={}, metavar="JSON|FILE.json", help=description
         )
     command.add_argument(
-        "--concurrency",
-        type=concurrency,
-        default=1,
-        metavar="N|JSON|FILE.json",
-        help="parallel evaluations (default 1), or separate setup/agent/verify limits",
-    )
-    command.add_argument(
         "--cache",
         type=Path,
         default=Path(".cache/eval-anything"),
         help="task and source cache (default .cache/eval-anything)",
-    )
-    command.add_argument(
-        "--output",
-        type=Path,
-        default=Path("outputs/run"),
-        help="results directory (default outputs/run)",
     )
     command.add_argument(
         "--setup-proxy",
@@ -108,9 +75,63 @@ def main():
         help="HTTP(S) proxy for benchmark runtime traffic",
     )
 
+
+def main():
+    parser = argparse.ArgumentParser(prog="eval-anything")
+    commands = parser.add_subparsers(required=True)
+    command = commands.add_parser("run")
+    command.set_defaults(handler=run)
+    environment_options(command)
+    command.add_argument("benchmark", choices=BENCHMARKS)
+    command.add_argument(
+        "--harness", help="EnvWeaver Agent class (defaults to the benchmark preset)"
+    )
+    command.add_argument(
+        "--harness-settings",
+        type=json_object,
+        default={},
+        metavar="JSON|FILE.json",
+        help="constructor arguments for the selected EnvWeaver Agent",
+    )
+    command.add_argument(
+        "--concurrency",
+        type=concurrency,
+        default=1,
+        metavar="N|JSON|FILE.json",
+        help="parallel evaluations (default 1), or separate setup/agent/verify limits",
+    )
+    command.add_argument(
+        "--output",
+        type=Path,
+        default=Path("outputs/run"),
+        help="results directory (default outputs/run)",
+    )
     command.add_argument(
         "--resume", action="store_true", help="continue the matching run in --output"
     )
+    setup = commands.add_parser("prepare", help="prepare cached tasks without a model")
+    setup.set_defaults(handler=prepare)
+    setup.add_argument(
+        "benchmark", choices=[name for name, cls in BENCHMARKS.items() if callable(cls.inventory)]
+    )
+    setup.add_argument("--task", action="append", help="restrict preparation to named tasks")
+    environment_options(setup)
+    mode = setup.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--check-only", action="store_true", help="inspect local files and images only"
+    )
+    mode.add_argument(
+        "--verify-setup",
+        action="store_true",
+        help="test setup in disposable sandboxes and check supported verifier dependencies",
+    )
+
+    setup.add_argument(
+        "--check-services",
+        metavar="MODEL_API_BASE",
+        help="also check HTTP connectivity from setup (GDPval, requires --verify-setup)",
+    )
+
     from .benchmarks.gdpval.score import score
 
     scoring = commands.add_parser("score", help="blind pairwise evaluation of saved submissions")

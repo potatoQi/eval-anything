@@ -1,6 +1,7 @@
 from contextlib import nullcontext
 
 from ..base import Benchmark
+from ..docker import SDK_VERSION
 from .prepare import ASSETS, RUNNER_INPUTS, ensure_claw, save_claw
 from .rounds import for_round
 
@@ -9,6 +10,7 @@ class ClawGeneral(Benchmark):
     name = "claw-eval-general"
     harness = "ClawEvalAgent"
     size = 161
+    pool_directory = f"pool-ew-{SDK_VERSION}"
     trials = 3
     fixed_harness = True
     repo = "claw-eval/claw-eval"

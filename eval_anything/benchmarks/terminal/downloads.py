@@ -19,6 +19,7 @@ from ..docker import docker
 from .pypi import simple_page
 
 ASSETS = Path(__file__).parent / "assets"
+RELEASE_ENV = (ASSETS / "release-env.sh").read_text()
 DIGESTS = json.loads((ASSETS / "uv-0.9.5.json").read_text())
 ORIGINS = {
     "uv": "https://github.com/astral-sh/uv/releases/download/0.9.5/",
@@ -106,24 +107,31 @@ def release_mirror(gateway, client):
             thread.join()
 
 
+@contextmanager
+def task_mirror(instance):
+    """Use the same per-container download cache for grading and dependency checks."""
+    with ExitStack() as stack:
+        url = ""
+        if instance and instance.host is None and instance.backend == "docker":
+            try:
+                networks = json.loads(
+                    docker("inspect", "-f", "{{json .NetworkSettings.Networks}}", instance.id)
+                )
+                if len(networks) == 1:
+                    (network,) = networks.values()
+                    gateway, client = network.get("Gateway"), network.get("IPAddress")
+                    if gateway and client:
+                        url = stack.enter_context(release_mirror(gateway, client))
+            except (OSError, subprocess.CalledProcessError):
+                pass
+        yield url
+
+
 class TerminalVerifier(Verifier):
     def run(self, verifier_instance, *, task_instance=None, files=None, env=None):
-        with ExitStack() as stack:
-            if task_instance and task_instance.host is None and task_instance.backend == "docker":
-                try:
-                    networks = json.loads(
-                        docker(
-                            "inspect", "-f", "{{json .NetworkSettings.Networks}}", task_instance.id
-                        )
-                    )
-                    if len(networks) == 1:
-                        (network,) = networks.values()
-                        gateway, client = network.get("Gateway"), network.get("IPAddress")
-                        if gateway and client:
-                            url = stack.enter_context(release_mirror(gateway, client))
-                            env = {**(env or {}), "TB_RELEASE_MIRROR": url}
-                except (OSError, subprocess.CalledProcessError):
-                    pass
+        with task_mirror(task_instance) as url:
+            if url:
+                env = {**(env or {}), "TB_RELEASE_MIRROR": url}
             return super().run(verifier_instance, task_instance=task_instance, files=files, env=env)
 
 

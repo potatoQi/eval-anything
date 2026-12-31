@@ -4,6 +4,7 @@ import json
 import tarfile
 import tempfile
 import unittest
+from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -121,6 +122,75 @@ class EvaluationTests(unittest.TestCase):
                 self.assertEqual(summary["pass_all_rate"], (bench.size - 1) / bench.size)
                 self.assertEqual("pass_cubed" in summary, isinstance(bench, ClawGeneral))
 
+    def test_deepswe_build_and_pool_follow_installed_sdk(self):
+        from eval_anything.benchmarks import deepswe
+
+        bench = DeepSWE(gateway={"url": "http://model", "api_key": "key"})
+        sdk = version("envweaver")
+        with (
+            patch.object(deepswe, "present", return_value=False),
+            patch.object(deepswe, "build") as build,
+            patch.object(deepswe, "docker", side_effect=["tools-id", "task-id"]),
+            patch.object(deepswe, "HarborTask") as task,
+        ):
+            task.return_value.image_id = "base-id"
+            task.return_value.image = "base:latest"
+            task.return_value.resources = {}
+            task.return_value.verifier = {"collect": [], "timeout_sec": 30}
+            bench.prepare(None, Path("/checkout"), ["task"], None)
+        tools, derived = build.call_args_list
+        tag, recipe, _ = tools.args
+        self.assertIn(f"envweaver=={sdk}", recipe)
+        self.assertIn(sdk, tag)
+        self.assertIn(sdk, bench.pool_directory)
+        self.assertIn(f"FROM {tag} AS tools", derived.args[1])
+
+    def test_claw_existing_runner_needs_no_fixture_download(self):
+        from eval_anything.benchmarks.claw import prepare
+
+        with (
+            patch.object(prepare, "present", return_value=True),
+            patch.object(prepare, "unpack") as download,
+            patch.object(prepare, "build_runner") as build,
+        ):
+            prepare.ensure_claw(Path("/checkout"), ["T1"], None)
+        download.assert_not_called()
+        build.assert_not_called()
+
+    def test_claw_fetches_verified_fixtures_once_outside_checkout(self):
+        from eval_anything.benchmarks.claw import prepare
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            archive = root / "fixtures.tar.gz"
+            with tarfile.open(archive, "w:gz") as tar:
+                item = tarfile.TarInfo("fixtures/T1/fixtures/docs/task.pdf")
+                item.size = 4
+                tar.addfile(item, io.BytesIO(b"test"))
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            source = root / "sources" / "checkout"
+            source.mkdir(parents=True)
+            proxy = "http://localhost:29080"
+            with (
+                patch.object(prepare, "present", side_effect=lambda tag: tag != prepare.CLAW_IMAGE),
+                patch.object(prepare, "build_runner") as build,
+                patch.object(prepare, "FIXTURES_URL", archive.as_uri()),
+                patch.object(prepare, "unpack", wraps=unpack) as download,
+            ):
+                with self.assertRaisesRegex(ValueError, "checksum"):
+                    prepare.ensure_claw(source, ["T1"], proxy)
+                build.assert_not_called()
+                with patch.object(prepare, "FIXTURES_SHA256", digest):
+                    prepare.ensure_claw(source, ["T1"], proxy)
+                    dest = source.parent / f"fixtures-{digest}"
+                    download.assert_called_with(archive.as_uri(), digest, dest, proxy)
+                    build.assert_called_once_with(source, ["T1"], proxy, dest)
+                    self.assertEqual((dest / "T1/fixtures/docs/task.pdf").read_bytes(), b"test")
+                    self.assertFalse(list(source.iterdir()))
+                    archive.unlink()
+                    prepare.ensure_claw(source, ["T1"], None)
+                    self.assertEqual(build.call_count, 2)
+
     def test_claw_runner_selects_the_general_split_from_a_full_checkout(self):
         from eval_anything.benchmarks.claw.prepare import build_runner
 
@@ -130,7 +200,13 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual(rules[0], "*")
             self.assertEqual([r for r in rules if r.startswith("!tasks/")], ["!tasks/T1"])
             self.assertIn("!src", rules)
-            self.assertIn("--build-context", args)
+            self.assertIn("fixtures=/supplement", args)
+            self.assertIn("COPY --link --from=fixtures / ./tasks", recipe.read_text())
+            sdk = version("envweaver")
+            self.assertIn(f"ENVWEAVER_VERSION={sdk}", args)
+            self.assertIn("envweaver==${ENVWEAVER_VERSION}", recipe.read_text())
+            self.assertIn(sdk, args[args.index("-t") + 1])
+            self.assertIn(sdk, ClawGeneral.pool_directory)
 
         with patch("eval_anything.benchmarks.claw.prepare.docker", side_effect=check_build):
-            build_runner(Path("/checkout"), ["T1"], None)
+            build_runner(Path("/checkout"), ["T1"], None, Path("/supplement"))

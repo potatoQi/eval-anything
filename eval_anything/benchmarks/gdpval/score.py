@@ -4,7 +4,8 @@ import json
 import os
 import random
 import subprocess
-from collections import Counter
+import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -14,7 +15,9 @@ import urllib3
 
 from ...sources import checksum
 from .data import GOLD, Dataset
-from .judge import PANEL, judge, rendered
+from .judge import PANEL, JudgeError, judge, judge_identity
+from .materials import DEFAULT_LIMITS, EDGES, CapacityError, compose, unpack
+from .report import summarize
 from .submissions import EXCLUDED_SUBMISSIONS, load_source
 
 
@@ -24,16 +27,50 @@ def dump(path, value):
     part.replace(path)
 
 
+def evaluate_pair(sections, slot, config, cache, image, result):
+    """Only reduce image size. Keep the same judge, order and all materials."""
+    attempt = result["attempts"][-1]
+    if any(media for _, _, files in sections for _, _, media in files):
+        slot = "gemini"
+    limits = config[slot]["limits"]
+    for edge in EDGES:
+        audit = {}
+        attempt["renders"].append(audit)
+        try:
+            parts = compose(sections, cache, image, edge, limits, audit)
+
+            result["judge"] = judge_identity(slot, config[slot])
+            return judge(config, slot, parts, attempt["requests"])
+        except CapacityError as exc:
+            audit["error"] = str(exc)
+            if edge == EDGES[-1] or not audit["images"] or audit["images"] > limits["max_images"]:
+                raise
+
+
 def score(args):
     from ...runner import expand
 
     config = expand(args.judges, os.environ)
-    if set(config) != set(PANEL):
+    if not isinstance(config, dict) or set(config) != set(PANEL):
         raise ValueError("Provide gpt, claude, and gemini endpoints in --judges")
+    public_judges = {}
     for slot in PANEL:
-        if set(config[slot]) != {"base_url", "api_key"} or not all(config[slot].values()):
+        cfg = config[slot]
+        if not isinstance(cfg, dict) or not all(
+            isinstance(cfg.get(k), str) and cfg[k].strip() for k in ("base_url", "api_key")
+        ):
             raise ValueError(f"Provide base_url and api_key for {slot}")
-        url = urlsplit(config[slot]["base_url"])
+        if cfg.keys() - {"base_url", "api_key", "limits", "model", "reasoning_effort"}:
+            raise ValueError(f"Unknown judge setting for {slot}")
+        limits = cfg.get("limits", {})
+        if (
+            not isinstance(limits, dict)
+            or limits.keys() - DEFAULT_LIMITS.keys()
+            or any(type(v) is not int or v < 1 for v in limits.values())
+        ):
+            raise ValueError(f"Provide positive integer limits for {slot}: {list(DEFAULT_LIMITS)}")
+        cfg["limits"] = DEFAULT_LIMITS | limits
+        url = urlsplit(cfg["base_url"])
         if (
             url.scheme not in {"http", "https"}
             or not url.hostname
@@ -43,6 +80,7 @@ def score(args):
             or url.fragment
         ):
             raise ValueError(f"Provide a service base URL without credentials or query for {slot}")
+        public_judges[slot] = [*judge_identity(slot, cfg), cfg["base_url"], cfg["limits"]]
     if args.left == args.right:
         raise ValueError("Choose two distinct submission sources")
     if args.concurrency < 1:
@@ -89,7 +127,14 @@ def score(args):
         protocol = hashlib.sha256(
             b"".join(
                 (Path(__file__).parent / name).read_bytes()
-                for name in ("score.py", "judge.py", "office.py", "assets/render.py")
+                for name in (
+                    "score.py",
+                    "judge.py",
+                    "materials.py",
+                    "office.py",
+                    "assets/render.py",
+                    "submissions.py",
+                )
             )
         ).hexdigest()
         descriptor = {
@@ -98,7 +143,7 @@ def score(args):
             "left": args.left,
             "right": args.right,
             "seed": args.seed,
-            "judges": {k: [*PANEL[k], v["base_url"]] for k, v in config.items()},
+            "judges": public_judges,
             "image": image,
             "inputs": {i: [identify(left[i]), identify(right[i])] for i in ids},
             "skipped_tasks": sorted(skipped),
@@ -122,12 +167,22 @@ def score(args):
 
         def compare(task):
             record = root / "votes" / (task + ".json")
+            attempts = []
             if args.resume and record.exists():
                 existing = json.loads(record.read_text())
                 if existing["outcome"] != "error":
-                    return existing["outcome"]
+                    return existing
+                attempts = existing["attempts"]
             slot, swap = schedule[task]
-            result = {"task_id": task, "a_source": "right" if swap else "left"}
+            start = time.monotonic()
+            attempt = {"requests": [], "renders": []}
+            attempts.append(attempt)
+            result = {
+                "task_id": task,
+                "a_source": "right" if swap else "left",
+                "attempts": attempts,
+            }
+            stage = "generation"
             try:
                 lhs, rhs = left[task], right[task]
                 if "error" in (lhs["status"], rhs["status"]):
@@ -142,21 +197,19 @@ def score(args):
                 else:
                     a, b = (rhs, lhs) if swap else (lhs, rhs)
                     row = gold.rows[task]
-                    parts = [{"text": "Task:\n" + row["prompt"] + "\nReference files:"}]
-                    for label, files in [
-                        (None, {n: gold.reference(n) for n in row["reference_files"]}),
-                        ("A", a),
-                        ("B", b),
-                    ]:
-                        if label:
-                            parts.append({"text": f"Submission {label}:\n" + files["text"]})
-                            files = files["files"]
-                        for name, path in files.items():
-                            parts.extend(rendered(Path(name).name, path, args.cache, image))
-                    if any(p.get("mime", "").startswith(("audio/", "video/")) for p in parts):
-                        slot = "gemini"
-                    result["judge"] = PANEL[slot]
-                    decision = judge(config, slot, parts)
+                    stage = "reference"
+                    references = {n: gold.reference(n) for n in row["reference_files"]}
+                    stage = "render"
+                    sections = unpack(
+                        [
+                            ("Task Description", row["prompt"], {}),
+                            ("Reference Files", "", references),
+                            ("Submission A", a["text"], a["files"]),
+                            ("Submission B", b["text"], b["files"]),
+                        ],
+                        args.cache,
+                    )
+                    decision = evaluate_pair(sections, slot, config, args.cache, image, result)
                     choice = decision["winner"]
                     outcome = (
                         "tie"
@@ -167,6 +220,8 @@ def score(args):
                 result["outcome"] = outcome
             except (
                 BadZipFile,
+                zlib.error,
+                RuntimeError,
                 OSError,
                 ValueError,
                 KeyError,
@@ -175,28 +230,31 @@ def score(args):
                 subprocess.SubprocessError,
                 urllib3.exceptions.HTTPError,
             ) as exc:
-                result.update(outcome="error", error=str(exc))
+                if isinstance(exc, CapacityError):
+                    stage = "capacity"
+                elif isinstance(exc, JudgeError):
+                    stage = exc.kind
+                elif attempt["requests"]:
+                    stage = "judge"
+                attempt.update(error=str(exc), error_kind=stage)
+                result.update(outcome="error", error=str(exc), error_kind=stage)
+            attempt["seconds"] = round(time.monotonic() - start, 4)
             dump(record, result)
-            return result["outcome"]
+            return result
 
         with ThreadPoolExecutor(args.concurrency) as pool:
-            counts = Counter(pool.map(compare, ids))
-        valid = sum(counts[k] for k in ("left", "right", "tie"))
+            votes = list(pool.map(compare, ids))
         summary = {
-            "left": args.left,
-            "right": args.right,
-            "compared": valid,
-            "selected": len(ids),
+            **summarize(votes, gold.rows),
             "skipped_tasks": sorted(skipped),
             "missing_left": len(gold.rows.keys() - left.keys()),
             "missing_right": len(gold.rows.keys() - right.keys()),
-            "left_wins": counts["left"],
-            "ties": counts["tie"],
-            "right_wins": counts["right"],
-            "errors": counts["error"],
-            "left_preference": (counts["left"] + 0.5 * counts["tie"]) / valid if valid else None,
         }
         dump(root / "summary.json", summary)
-        print(json.dumps(summary, ensure_ascii=False))
-        if counts["error"]:
+        print(
+            json.dumps(
+                {k: v for k, v in summary.items() if not k.startswith("by_")}, ensure_ascii=False
+            )
+        )
+        if summary["errors"]:
             raise ValueError("Some comparisons failed; see votes/ and retry with --resume")

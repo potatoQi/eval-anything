@@ -1,5 +1,13 @@
 # Claw-Eval General
 
+## 题目附件
+
+首次构建 General 评测镜像时，程序从 [ClawEval General Fixtures v1](https://github.com/potatoQi/eval-anything/releases/tag/claw-fixtures-v1) 下载约 6.49 MiB 的补充包，包含 T091、T096、T097、T098 缺少的 6 个文件。下载沿用 `--setup-proxy`，无需手动解压或下载完整的上游数据集。
+
+程序按源码中固定的 SHA256 校验压缩包，将解压结果缓存到 `<cache>/claw-eval-general/<revision>/sources/fixtures-<SHA256>/`。Docker 通过独立构建上下文将附件放入 `/opt/claw/tasks/`。已有镜像可直接复用，重建镜像时可复用已缓存的附件。校验失败时不会使用该压缩包构建镜像。
+
+若宿主机和 Docker 构建容器使用不同的代理地址，可省略 `--setup-proxy`，用小写 `https_proxy` 指定宿主机下载代理，用大写 `HTTP_PROXY` 和 `HTTPS_PROXY` 指定构建 General 评测镜像时可达的代理。容器内的 `127.0.0.1` 指向容器自身。
+
 ## 参数怎么填
 
 仅支持 `ClawEvalAgent`。每次做题尝试自动使用独立的 `X-Session-Id`，同题续答复用该 ID，整题重试或下一轮评测会换新 ID。可用 `agent/result.json` 的 `metadata.model_session_id` 核对做题网关日志。

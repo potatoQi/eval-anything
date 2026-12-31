@@ -1,30 +1,23 @@
 import io
 import json
 import tempfile
-import threading
 import unittest
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
-from urllib.error import HTTPError
-from urllib.request import ProxyHandler, Request, build_opener
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
-import envweaver as ew
-
 from eval_anything.benchmarks.gdpval import GDPval
 from eval_anything.benchmarks.gdpval.data import Dataset
-from eval_anything.benchmarks.gdpval.judge import judge, rendered
+from eval_anything.benchmarks.gdpval.judge import judge
+from eval_anything.benchmarks.gdpval.materials import DEFAULT_LIMITS, compose, unpack
 from eval_anything.benchmarks.gdpval.office import office_copy
 from eval_anything.benchmarks.gdpval.submissions import load_source
 from eval_anything.runner import agent_class, evaluate
 
 
 class GDPvalTests(unittest.TestCase):
-    @unittest.skipUnless(hasattr(ew, "StirrupAgent"), "requires Stirrup SDK")
     def test_model_session_is_scoped_to_one_generation_attempt(self):
         options = {
             "headers": {"x-session-id": "stale", "X-Client": "client"},
@@ -34,13 +27,17 @@ class GDPvalTests(unittest.TestCase):
         agent = agent_class(bench, bench.harness)(
             model="openai/test", context_window_tokens=4096, max_tokens=64, client_kwargs=options
         )
+        self.assertEqual(
+            agent._identity()["class"], "eval_anything.benchmarks.gdpval.agent.StirrupAgent"
+        )
         sessions = set()
         for attempt in (agent.new(), agent.new()):
             attempt._python = "python3"
             attempt._remote = "/tmp/stirrup"
             attempt._output = Mock()
             with patch.object(attempt, "_upload_text", return_value="settings.json") as upload:
-                attempt._command("do the task", [])
+                command = attempt._command("do the task", [])
+                self.assertEqual(command[1], "/tmp/stirrup/web_tools.py")
             session = attempt._output.update.call_args.kwargs["metadata"]["model_session_id"]
             kwargs = json.loads(upload.call_args.args[1])["client"]["kwargs"]
             self.assertEqual(
@@ -53,6 +50,7 @@ class GDPvalTests(unittest.TestCase):
                     }
                 },
             )
+            self.assertEqual(attempt._process_env()["GDPVAL_WEB_SESSION"], session)
             sessions.add(session)
         self.assertEqual(len(sessions), 2)
         self.assertEqual(agent.config["client_kwargs"], options)
@@ -73,6 +71,7 @@ class GDPvalTests(unittest.TestCase):
                 (cache / name).write_text(name)
             bench = GDPval()
             with (
+                patch("eval_anything.benchmarks.gdpval.ensure_images"),
                 patch.object(bench, "load_source", return_value=dataset),
                 patch.object(
                     dataset, "reference", side_effect=lambda name: cache / name
@@ -169,92 +168,10 @@ class GDPvalTests(unittest.TestCase):
             (agent["version"], agent["max_tokens"], agent["reasoning_effort"]),
             ("0.2.2", 123, "high"),
         )
-        self.assertEqual(agent["env"]["BRAVE_API_KEY"], "test")
+        self.assertNotIn("BRAVE_API_KEY", agent["env"])
+        self.assertEqual(agent["env"]["GDPVAL_SEARCH_BACKEND"], "brave")
         with self.assertRaisesRegex(ValueError, "max_turns"):
             GDPval().runtime(output=None, proxy=None, config={}, agent={"max_turns": 1})
-
-    def test_brave_key_settings(self):
-        for invalid in ([], [""], ["first", 123]):
-            with self.assertRaisesRegex(ValueError, "brave_api_key"):
-                GDPval(brave_api_key=invalid)
-        bench = GDPval(brave_api_key=["first", "first"])
-        agent = {"model": "openai/test", "context_window_tokens": 262144}
-        with bench.runtime(output=None, proxy=None, config={}, agent=agent):
-            self.assertEqual(agent["env"], {"BRAVE_API_KEY": "first"})
-
-    def test_brave_gateway_concurrent_search_and_resume(self):
-        bench = GDPval(brave_api_key=["first", "second", "third"])
-        config = {"task_runtime_config": {"network": "host"}}
-        both_in_flight = threading.Barrier(2, timeout=5)
-        calls = []
-
-        def upstream(method, url, *, headers, **kwargs):
-            key = headers["X-Subscription-Token"]
-            query = url.split("?", 1)[1]
-            calls.append((key, query))
-            if key == "first":
-                both_in_flight.wait()
-                code = 402
-            else:
-                code = {"q=exhaust": 402, "q=denied": 403}.get(query, 200)
-            return SimpleNamespace(status=code, data=b"result", headers={})
-
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            patch("eval_anything.benchmarks.gdpval.brave.docker", return_value="1"),
-            patch("eval_anything.benchmarks.gdpval.brave.urllib3.PoolManager") as http,
-        ):
-            out = Path(directory)
-            http.return_value.request.side_effect = upstream
-
-            @contextmanager
-            def gateway():
-                agent = {"model": "openai/test", "context_window_tokens": 262144}
-                with bench.runtime(output=out, proxy=None, config=config, agent=agent):
-                    env = agent["env"]
-                    self.assertTrue(set(bench.brave_keys).isdisjoint(env.values()))
-
-                    def search(query, token=None):
-                        req = Request(
-                            env["GDPVAL_BRAVE_SEARCH_URL"] + "?q=" + query,
-                            headers={"X-Subscription-Token": token or env["BRAVE_API_KEY"]},
-                        )
-                        with build_opener(ProxyHandler({})).open(req, timeout=8) as r:
-                            return r.read()
-
-                    yield search
-
-            with gateway() as search:
-                with self.assertRaises(HTTPError) as denied:
-                    search("A", "wrong")
-                self.assertEqual(denied.exception.code, 403)
-                self.assertFalse(calls)
-                with ThreadPoolExecutor(2) as pool:
-                    self.assertEqual(list(pool.map(search, ["A", "B"])), [b"result"] * 2)
-                self.assertCountEqual(
-                    calls, [(k, q) for k in ("first", "second") for q in ("q=A", "q=B")]
-                )
-
-            with gateway() as search:
-                calls.clear()
-                self.assertEqual(search("resume"), b"result")
-                with self.assertRaises(HTTPError) as denied:
-                    search("denied")
-                self.assertEqual(denied.exception.code, 403)
-                for _ in range(2):
-                    with self.assertRaises(HTTPError) as exhausted:
-                        search("exhaust")
-                    self.assertEqual(exhausted.exception.code, 402)
-                self.assertEqual(
-                    calls,
-                    [
-                        ("second", "q=resume"),
-                        ("second", "q=denied"),
-                        ("second", "q=exhaust"),
-                        ("third", "q=exhaust"),
-                    ],
-                )
-            self.assertEqual((out / ".brave-index").read_text(), "3")
 
     def test_chat_judge_accepts_only_verdict_fields(self):
         config = {"gpt": {"base_url": "http://localhost/v1", "api_key": "test"}}
@@ -263,18 +180,17 @@ class GDPvalTests(unittest.TestCase):
             response = {"choices": [{"finish_reason": "stop", "message": {"content": content}}]}
             with (
                 self.subTest(content=content),
+                patch("time.sleep"),
                 patch(
                     "urllib3.request",
                     return_value=SimpleNamespace(status=200, data=json.dumps(response)),
                 ),
             ):
                 if content is None or content == "[]":
-                    with self.assertRaisesRegex(
-                        TypeError if content is None else ValueError, "verdict"
-                    ):
-                        judge(config, "gpt", [])
+                    with self.assertRaisesRegex(ValueError, "verdict"):
+                        judge(config, "gpt", [], [])
                 else:
-                    self.assertEqual(judge(config, "gpt", []), verdict)
+                    self.assertEqual(judge(config, "gpt", [], []), verdict)
 
     def test_archived_video_sent_to_native_gemini(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -282,7 +198,8 @@ class GDPvalTests(unittest.TestCase):
             archive = root / "example.zip"
             with ZipFile(archive, "w") as z:
                 z.writestr("project/example.mp4", b"example video")
-            parts = rendered(archive.name, archive, root, "unused")
+            sections = unpack([("Submission A", "", {archive.name: archive})], root)
+            parts = compose(sections, root, "unused", 2048, DEFAULT_LIMITS, {})
             requests = []
 
             def respond(method, url, **kwargs):
@@ -322,11 +239,14 @@ class GDPvalTests(unittest.TestCase):
                     {"gemini": {"base_url": "http://localhost/v1beta", "api_key": "test"}},
                     "gemini",
                     parts,
+                    [],
                 )
             self.assertEqual(result["winner"], "tie")
             self.assertEqual(requests[1][2], b"example video")
             contents = json.loads(requests[2][2])["contents"][0]["parts"]
-            self.assertEqual(contents[-1]["fileData"]["mimeType"], "video/mp4")
+            self.assertEqual(
+                next(p["fileData"]["mimeType"] for p in contents if "fileData" in p), "video/mp4"
+            )
             self.assertEqual(requests[-1][:2], ("DELETE", "http://localhost/v1beta/files/xyz"))
 
     def test_office_input_copy_preserves_body_and_repairs_package(self):

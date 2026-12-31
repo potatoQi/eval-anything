@@ -4,9 +4,10 @@ WORKDIR /opt/claw
 COPY pyproject.toml ./
 COPY src ./src
 ARG PIP_INDEX_URL=https://pypi.org/simple
-RUN pip install --no-cache-dir ".[mock]" envweaver==0.0.2
+ARG ENVWEAVER_VERSION
+RUN pip install --no-cache-dir ".[mock]" "envweaver==${ENVWEAVER_VERSION}"
 COPY mock_services ./mock_services
-COPY --link --from=adapter fixtures ./tasks
+COPY --link --from=fixtures / ./tasks
 COPY --link tasks ./tasks
 COPY --from=adapter services.py snapshot.py ./
 ENV PYTHONPATH=/opt/claw/src

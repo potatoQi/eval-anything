@@ -18,7 +18,7 @@ from eval_anything.runner import agent_class, evaluate, run
 
 
 class ExamTests(unittest.TestCase):
-    def test_ale_session_header_is_per_attempt_and_keeps_resume_identity(self):
+    def test_ale_session_header_is_per_attempt_and_identity_is_stable(self):
         settings = {
             "extra_generation_kwargs": {
                 "headers": {"x-session-id": "old", "X-Client": "client"},
@@ -27,7 +27,9 @@ class ExamTests(unittest.TestCase):
         }
         cls = agent_class(LastExamDocker(), "AleClawAgent")
         agent = cls(options=settings)
-        native = ew.AleClawAgent(options=settings)
+        self.assertEqual(
+            agent._identity()["class"], "eval_anything.benchmarks.last_exam.agent.AleClawAgent"
+        )
         sessions = set()
 
         def check_request(attempt, *, output, **kwargs):
@@ -43,7 +45,7 @@ class ExamTests(unittest.TestCase):
         with patch.object(ew.AleClawAgent, "run", check_request):
             for attempt in (agent.new(), agent.new()):
                 attempt.run(goal=[], runtime=None, instance=None, output=Mock(), cwd="/tmp")
-                self.assertEqual(attempt._identity(), native._identity())
+                self.assertEqual(attempt._identity(), agent._identity())
         self.assertEqual(agent.config["options"], settings)
         self.assertIs(agent_class(LastExamDocker(), "CodexAgent"), ew.CodexAgent)
 

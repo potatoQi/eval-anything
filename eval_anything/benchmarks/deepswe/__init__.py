@@ -4,33 +4,40 @@ from pathlib import Path
 
 from envweaver import RuntimeRef
 
-from ..docker import build, docker, present
+from ..docker import SDK_VERSION, build, docker, present
 from ..harbor import HarborBenchmark, HarborTask
 from .network import model_network
 
 ASSETS = Path(__file__).parent / "assets"
-TOOLS = "envweaver/deepswe-tools:mini-2.4.6"
+MINI_VERSION = "2.4.6"
+TOOLS_VERSION = f"mini-{MINI_VERSION}-ew-{SDK_VERSION}"
+TOOLS = f"envweaver/deepswe-tools:{TOOLS_VERSION}"
 
 
 class DeepSWE(HarborBenchmark):
     name = "deepswe-v1.1"
     harness = "MiniSweAgent"
     size = 113
+    pool_directory = f"pool-{TOOLS_VERSION}"
     repo = "datacurve-ai/deep-swe"
     revision = "0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea"
     checksum = "2c3178146ae5d5e4dce988691e90e79c608fcc9d2ea0c9f20ac96e137f73b94b"
     bindings = ("GATEWAY_URL", "GATEWAY_TOKEN")
 
     def __init__(self, *, gateway):
-        if (
-            not isinstance(gateway, dict)
-            or set(gateway) != {"url", "api_key"}
-            or not all(isinstance(v, str) and v.strip() for v in gateway.values())
+        required = {"url", "api_key"}
+        if not isinstance(gateway, dict) or not all(
+            isinstance(gateway.get(key), str) and gateway[key].strip() for key in required
         ):
             raise ValueError(
                 "DeepSWE --benchmark-settings requires gateway with nonempty url and api_key"
             )
-        self.gateway = gateway
+        if unknown := gateway.keys() - required - {"timeout"}:
+            raise ValueError(f"Unknown DeepSWE gateway settings: {sorted(unknown)}")
+        timeout = gateway.get("timeout", 3700)
+        if type(timeout) not in (int, float) or not 0 < timeout < float("inf"):
+            raise ValueError("DeepSWE gateway.timeout must be a positive finite number of seconds")
+        self.gateway = {**gateway, "timeout": timeout}
 
     def prepare(self, pool, source, missing, proxy):
         if not missing:
@@ -39,7 +46,10 @@ class DeepSWE(HarborBenchmark):
             base = "public.ecr.aws/d3j8x8q7/swe-bench-202605:kh75679ajj3b8dtd7se3h7z0a1833y6r-v1.1"
             build(
                 TOOLS,
-                f"FROM {base}\nRUN --mount=type=cache,target=/root/.cache/pip,sharing=locked python3 -m venv /opt/deepswe/venv && /opt/deepswe/venv/bin/pip install envweaver==0.0.2 mini-swe-agent==2.4.6 'mcp>=2.3,<3'\n",
+                f"FROM {base}\n"
+                "RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked "
+                "python3 -m venv /opt/deepswe/venv && /opt/deepswe/venv/bin/pip install "
+                f"envweaver=={SDK_VERSION} mini-swe-agent=={MINI_VERSION} 'mcp>=2.3,<3'\n",
                 proxy,
             )
         tools_id = docker("image", "inspect", "-f", "{{.Id}}", TOOLS)
@@ -80,7 +90,10 @@ class DeepSWE(HarborBenchmark):
     @contextmanager
     def connect(self, output, config):
         with model_network(
-            self.gateway["url"], self.gateway["api_key"], output / ".gateway.json"
+            self.gateway["url"],
+            self.gateway["api_key"],
+            output / ".gateway.json",
+            timeout=self.gateway["timeout"],
         ) as (network, url, token):
             config.setdefault("task_runtime_config", {})["network"] = network
             yield {"GATEWAY_URL": url, "GATEWAY_TOKEN": token}

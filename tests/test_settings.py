@@ -118,6 +118,7 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(
                 gw.call_args.args[:2], ("http://your-gateway:8000/v1", "your-model-key")
             )
+            self.assertEqual(gw.call_args.kwargs["timeout"], 3700)
             self.assertEqual(config["task_runtime_config"]["network"], "internal")
             self.assertEqual(agent.config["env"]["OPENAI_API_KEY"], "local-token")
             self.assertEqual(agent.config["env"]["UPSTREAM"], "http://separate.example/v1")
@@ -126,7 +127,28 @@ class SettingsTests(unittest.TestCase):
                 [arg.replace("${GATEWAY_URL}", "http://sandbox/v1") for arg in cfg["extra_args"]],
             )
 
-    @unittest.skipUnless(hasattr(ew, "ClawEvalAgent"), "requires Claw SDK")
+    def test_deep_gateway_timeout_override(self):
+        with tempfile.TemporaryDirectory() as d:
+            (_, config), gw = self.invoke(
+                Path(d),
+                DEEP,
+                "--benchmark-settings",
+                '{"gateway":{"url":"http://model/v1","api_key":"key","timeout":42.5}}',
+            )
+            self.assertEqual(gw.call_args.kwargs["timeout"], 42.5)
+            self.assertNotIn("timeout", config)
+
+    def test_deep_rejects_invalid_gateway_settings(self):
+        gateway = {"url": "http://model/v1", "api_key": "key"}
+        for timeout in (0, -1, None, True, "3700", float("nan"), float("inf")):
+            with (
+                self.subTest(timeout=timeout),
+                self.assertRaisesRegex(ValueError, "gateway.timeout"),
+            ):
+                DeepSWE(gateway={**gateway, "timeout": timeout})
+        with self.assertRaisesRegex(ValueError, "timeout_sec"):
+            DeepSWE(gateway={**gateway, "timeout_sec": 60})
+
     def test_claw_native_model_is_independent_of_judge(self):
         with tempfile.TemporaryDirectory() as d:
             (agent, config), _ = self.invoke(
@@ -141,7 +163,6 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(agent.config["model"]["context_window"], 262144)
             self.assertEqual(config["verifier_env"]["CLAW_JUDGE_BASE_URL"], "http://judge")
 
-    @unittest.skipUnless(hasattr(ew, "ClawEvalAgent"), "requires Claw SDK")
     def test_claw_session_header_is_scoped_to_one_solver_attempt(self):
         with tempfile.TemporaryDirectory() as d:
             (agent, _), _ = self.invoke(
@@ -158,6 +179,9 @@ class SettingsTests(unittest.TestCase):
             'import os; print(os.environ["OPENAI_CUSTOM_HEADERS"])',
         ]
         inherited = "X-Client: keep\nx-SESSION-id: stale"
+        self.assertEqual(
+            agent._identity()["class"], "eval_anything.benchmarks.claw.agent.ClawEvalAgent"
+        )
         sessions = set()
         with patch.object(ew.ClawEvalAgent, "_command", return_value=read_headers):
             for attempt in (agent.new(), agent.new()):
@@ -171,7 +195,6 @@ class SettingsTests(unittest.TestCase):
                 self.assertEqual(headers, ["X-Client: keep", "X-Session-Id: " + session])
                 self.assertNotIn(session, sessions)
                 sessions.add(session)
-        self.assertEqual(agent._identity(), ew.ClawEvalAgent(**agent.config)._identity())
 
     def test_setup_and_runtime_proxy_are_independent(self):
         setup = "http://build.example:8080"
@@ -199,7 +222,6 @@ class SettingsTests(unittest.TestCase):
                 self.assertEqual(env.get("HTTPS_PROXY"), runtime_proxy)
                 self.assertNotIn(setup, str(cfg))
 
-    @unittest.skipUnless(hasattr(ew, "ClawEvalAgent"), "requires Claw SDK")
     def test_claw_applies_runtime_proxy_to_search_only(self):
         with tempfile.TemporaryDirectory() as d:
             (_, cfg), _ = self.invoke(

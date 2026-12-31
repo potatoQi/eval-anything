@@ -38,7 +38,11 @@ class HarborTask:
         if not present(self.image):
             docker("pull", self.image)
         self.image_id, _, cwd = docker(
-            "image", "inspect", "-f", "{{.Id}} {{.Config.WorkingDir}}", self.image
+            "image",
+            "inspect",
+            "-f",
+            '{{.Id}} {{with index .Config "WorkingDir"}}{{.}}{{end}}',
+            self.image,
         ).partition(" ")
         self.cwd = cwd or "/"
         self.resources = {
@@ -59,12 +63,15 @@ class HarborTask:
         settings,
         settings_file,
         context=(),
+        verifier_data=None,
         setup=None,
     ):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             # TaskPool.save materializes these files into the standalone package.
             (root / "tests").symlink_to((self.folder / "tests").resolve(), target_is_directory=True)
+            if verifier_data is not None:
+                (root / "data").symlink_to(verifier_data.resolve(), target_is_directory=True)
             shutil.copyfile(script, root / "run.py")
             (root / settings_file).write_text(json.dumps(settings))
             pool.save(

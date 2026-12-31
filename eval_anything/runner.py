@@ -4,11 +4,13 @@ import json
 import os
 import re
 from collections import defaultdict
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 
 import envweaver as ew
 
-from .benchmarks import BENCHMARKS, ClawGeneral, GDPval, LastExamDocker
+from .benchmarks import BENCHMARKS, ClawGeneral, GDPval, LastExamDocker, TerminalBench
+from .benchmarks.terminal.metrics import record_stages
+from .certificates import CA_TARGET, register_ca_bootstrap, task_ca_bundle, with_task_ca
 
 
 def expand(value, env):
@@ -28,9 +30,6 @@ def agent_class(benchmark, harness):
         raise ValueError(f"{benchmark.name} requires {benchmark.harness}")
     if harness == ClawGeneral.harness and not isinstance(benchmark, ClawGeneral):
         raise ValueError(f"{harness} requires {ClawGeneral.name} tasks")
-    cls = getattr(ew, harness, None)
-    if not isinstance(cls, type) or not issubclass(cls, ew.Agent) or cls is ew.Agent:
-        raise ValueError(f"Installed EnvWeaver does not provide Agent {harness}")
     if isinstance(benchmark, ClawGeneral):
         from .benchmarks.claw.agent import ClawEvalAgent
 
@@ -43,7 +42,11 @@ def agent_class(benchmark, harness):
         from .benchmarks.last_exam.agent import AleClawAgent
 
         return AleClawAgent
-    return cls
+    cls = getattr(ew, harness, None)
+    if not isinstance(cls, type) or not issubclass(cls, ew.Agent) or cls is ew.Agent:
+        raise ValueError(f"Installed EnvWeaver does not provide Agent {harness}")
+    adapt = getattr(benchmark, "adapt_agent_class", None)
+    return adapt(cls) if adapt else cls
 
 
 def run(args):
@@ -86,6 +89,13 @@ def run(args):
             "benchmark": bench_settings,
             "concurrency": args.concurrency,
         }
+        if isinstance(benchmark, GDPval):
+            fingerprint["web_keys"] = benchmark.key_digest
+        bundle = stack.enter_context(task_ca_bundle(env.get("SSL_CERT_FILE"), eval_cfg))
+        if bundle is not None:
+            fingerprint["task_ca_sha256"] = hashlib.sha256(
+                bundle[CA_TARGET].read_bytes()
+            ).hexdigest()
         if benchmark.pool_directory != "pool":
             fingerprint["task_pool"] = benchmark.pool_directory
         signature = {
@@ -98,6 +108,11 @@ def run(args):
             ).hexdigest(),
             "proxy": args.runtime_proxy,
         }
+
+        if isinstance(benchmark, GDPval):
+            signature.update(
+                search_backend=benchmark.routes["search"], fetch_backend=benchmark.routes["fetch"]
+            )
 
         def checkpoint():
             tmp = record.with_suffix(".tmp")
@@ -120,19 +135,23 @@ def run(args):
             checkpoint()
         bindings = stack.enter_context(runtime)
         agent = cls(**(expand(native, env | bindings) if bindings else agent_settings))
-        evaluate(tasks, agent, eval_cfg, args.concurrency, benchmark, out, args.resume)
+        evaluate(
+            tasks, agent, eval_cfg, args.concurrency, benchmark, out, args.resume, ca_bundle=bundle
+        )
 
 
-def evaluate(tasks, agent, eval_cfg, concurrency, benchmark, out, resume):
+def evaluate(tasks, agent, eval_cfg, concurrency, benchmark, out, resume, *, ca_bundle=None):
     valid = invalid = 0
     total_score = 0.0
 
     def run_round(number, *, result_value=None):
         nonlocal valid, invalid, total_score
         batches = defaultdict(list)
-        for task in benchmark.round_tasks(tasks, out, number):
+        round_tasks = list(benchmark.round_tasks(tasks, out, number))
+        register_ca_bootstrap(round_tasks, ca_bundle)
+        for task in round_tasks:
             timeout = eval_cfg.get("agent_timeout") or benchmark.agent_timeout(task)
-            batches[timeout].append(task)
+            batches[timeout].append(with_task_ca(task, ca_bundle))
         for timeout, group in batches.items():
             dest = out / f"round-{number}" / f"eval-{timeout:g}"
             results = ew.eval(
@@ -154,7 +173,13 @@ def evaluate(tasks, agent, eval_cfg, concurrency, benchmark, out, resume):
                     total_score += score
                 yield r["name"], v if result_value is None else result_value(dest, r)
 
-    metrics = benchmark.run_protocol(tasks, run_round)
+    stages = (
+        record_stages(out / "stage-metrics.json")
+        if isinstance(benchmark, TerminalBench)
+        else nullcontext()
+    )
+    with stages:
+        metrics = benchmark.run_protocol(tasks, run_round)
     result = {
         "tasks": len(tasks),
         "trials_per_task": benchmark.trials,

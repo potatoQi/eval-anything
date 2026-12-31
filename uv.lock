@@ -32,21 +32,16 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "envweaver" },
-    { name = "urllib3" },
-]
-
-[package.optional-dependencies]
-gdpval = [
     { name = "pyarrow" },
+    { name = "urllib3" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "envweaver", specifier = "==0.0.5" },
-    { name = "pyarrow", marker = "extra == 'gdpval'", specifier = ">=17" },
+    { name = "envweaver" },
+    { name = "pyarrow", specifier = ">=17" },
     { name = "urllib3", specifier = ">=2.3,<3" },
 ]
-provides-extras = ["gdpval"]
 
 [[package]]
 name = "jsonschema"

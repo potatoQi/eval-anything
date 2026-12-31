@@ -51,7 +51,7 @@ def open_model_response(pool, method, url, headers, body):
 
 
 @contextmanager
-def model_network(base_url, api_key, state_path):
+def model_network(base_url, api_key, state_path, *, timeout):
     parsed = urllib.parse.urlsplit(base_url)
     if (
         parsed.scheme not in ("http", "https")
@@ -65,7 +65,7 @@ def model_network(base_url, api_key, state_path):
     state = json.loads(state_path.read_text()) if state_path.exists() else {}
     name = state["name"] if "name" in state else "deepswe-" + uuid.uuid4().hex[:12]
     token = state["token"] if "token" in state else secrets.token_urlsafe(32)
-    pool = urllib3.PoolManager(maxsize=64, retries=False, timeout=1800)
+    pool = urllib3.PoolManager(maxsize=64, retries=False, timeout=timeout)
 
     class Gateway(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"

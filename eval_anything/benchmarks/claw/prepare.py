@@ -5,14 +5,21 @@ from pathlib import Path
 
 from envweaver import RuntimeRef, Verifier
 
-from ..docker import build_args, docker, present
+from ...sources import unpack
+from ..docker import SDK_VERSION, build_args, docker, present
 
 ASSETS = Path(__file__).parent / "assets"
 RUNNER_INPUTS = ("pyproject.toml", "src", "mock_services")
-CLAW_IMAGE = "eval-anything/claw-general:5680b8b"
+CLAW_IMAGE = f"eval-anything/claw-general:5680b8b-ew-{SDK_VERSION}"
+
+FIXTURES_URL = (
+    "https://github.com/potatoQi/eval-anything/releases/download/"
+    "claw-fixtures-v1/claw-general-fixtures.tar.gz"
+)
+FIXTURES_SHA256 = "dd7c535372b0f8b4e869271cad25f2d5fe0500db515c77969243ca7cfa0e3bc1"
 
 
-def build_runner(source, names, proxy):
+def build_runner(source, names, proxy, fixtures):
     # The upstream .dockerignore applies to the sidecar. The runner needs its own
     # filter, including when an existing cache contains all three splits.
     with tempfile.TemporaryDirectory() as temp:
@@ -31,8 +38,12 @@ def build_runner(source, names, proxy):
             "PYTHON_BASE_IMAGE",
             "--build-arg",
             "PIP_INDEX_URL",
+            "--build-arg",
+            f"ENVWEAVER_VERSION={SDK_VERSION}",
             "--build-context",
             f"adapter={ASSETS}",
+            "--build-context",
+            f"fixtures={fixtures}",
             "-f",
             recipe,
             "-t",
@@ -53,7 +64,9 @@ def ensure_claw(source, names, proxy):
             source,
         )
     if not present(CLAW_IMAGE):
-        build_runner(source, names, proxy)
+        fixtures = source.parent / f"fixtures-{FIXTURES_SHA256}"
+        unpack(FIXTURES_URL, FIXTURES_SHA256, fixtures, proxy)
+        build_runner(source, names, proxy, fixtures)
 
 
 def save_claw(pool, names):

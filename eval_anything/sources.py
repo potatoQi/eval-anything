@@ -6,6 +6,28 @@ import subprocess
 import tarfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
+
+
+def validate_proxy(value):
+    if not isinstance(value, str):
+        raise TypeError("Expected a proxy URL")
+    try:
+        url = urlsplit(value)
+        if (
+            url.scheme in ("http", "https")
+            and url.hostname
+            and url.username is None
+            and url.password is None
+            and url.path in ("", "/")
+            and not url.query
+            and not url.fragment
+            and url.port != 0
+        ):
+            return value
+    except ValueError:
+        pass
+    raise ValueError("expected an HTTP(S) proxy URL without credentials")
 
 
 def checksum(path):

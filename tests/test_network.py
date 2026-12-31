@@ -34,7 +34,45 @@ class QuietHandler(BaseHTTPRequestHandler):
         pass
 
 
+def local_docker(*args):
+    if args[:2] == ("network", "inspect"):
+        if "--format" in args:
+            return '{"sandbox":{"IPv4Address":"127.0.0.1/8"}}'
+        return '[{"IPAM":{"Config":[{"Gateway":"127.0.0.1","Subnet":"127.0.0.0/8"}]}}]'
+    return ""
+
+
 class NetworkTests(unittest.TestCase):
+    def test_gateway_times_out_stalled_upstream_without_retrying(self):
+        calls = []
+        release = threading.Event()
+
+        class Origin(QuietHandler):
+            def do_POST(self):
+                calls.append(self.path)
+                release.wait(5)
+
+        with (
+            serve(Origin) as upstream,
+            tempfile.TemporaryDirectory() as temp,
+            patch("eval_anything.benchmarks.deepswe.network.docker", side_effect=local_docker),
+            model_network(upstream + "/v1", "test", Path(temp) / "state.json", timeout=0.2) as (
+                _,
+                url,
+                token,
+            ),
+        ):
+            client = HTTPConnection(urlsplit(url).netloc, timeout=3)
+            try:
+                client.request(
+                    "POST", "/v1/chat/completions", b"{}", {"Authorization": "Bearer " + token}
+                )
+                self.assertEqual(client.getresponse().status, 502)
+                self.assertEqual(calls, ["/v1/chat/completions"])
+            finally:
+                release.set()
+                client.close()
+
     def test_gateway_reuses_connections_without_replaying_posts(self):
         calls = []
         first = threading.Event()
@@ -66,18 +104,15 @@ class NetworkTests(unittest.TestCase):
                 self.wfile.write(data)
                 self.close_connection = data == b"cut"
 
-        def docker(*args):
-            if args[:2] == ("network", "inspect"):
-                if "--format" in args:
-                    return '{"sandbox":{"IPv4Address":"127.0.0.1/8"}}'
-                return '[{"IPAM":{"Config":[{"Gateway":"127.0.0.1","Subnet":"127.0.0.0/8"}]}}]'
-            return ""
-
         with (
             serve(Origin) as upstream,
             tempfile.TemporaryDirectory() as temp,
-            patch("eval_anything.benchmarks.deepswe.network.docker", side_effect=docker),
-            model_network(upstream + "/v1", "test", Path(temp) / "state.json") as (_, url, token),
+            patch("eval_anything.benchmarks.deepswe.network.docker", side_effect=local_docker),
+            model_network(upstream + "/v1", "test", Path(temp) / "state.json", timeout=5) as (
+                _,
+                url,
+                token,
+            ),
         ):
             client = HTTPConnection(urlsplit(url).netloc, timeout=5)
             self.addCleanup(client.close)
